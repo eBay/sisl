@@ -179,10 +179,6 @@ public:
         // be frequent, we simply mark to skip that much data and then when we are really needed we compact them.
         m_data_skip_count += upto_bit;
         m_alloced_slots -= upto_bit;
-        if (m_data_skip_count > compaction_threshold) {
-            std::memmove((void*)&m_slot_data[0], (void*)&m_slot_data[m_data_skip_count], (sizeof(T) * m_alloced_slots));
-            m_data_skip_count = 0;
-        }
 
         // auto prev_ref_idx = m_slot_ref_idx;
         m_slot_ref_idx += upto_bit;
@@ -190,6 +186,18 @@ public:
 
         // TODO: Do a callback on how much has been moved forward to
         // m_on_sweep_cb(m_slot_ref_idx - prev_ref_idx);
+
+        if (m_data_skip_count > m_alloced_slots) {
+            // Compaction moves the live window to the head, so the skipped slots become usable at the tail again.
+            // The truncation above is already committed: if growing the bitsets throws, compaction is retried on the
+            // next truncate.
+            const auto total_slots = m_alloced_slots + m_data_skip_count;
+            m_comp_slot_bits.resize(total_slots);
+            m_active_slot_bits.resize(total_slots);
+            std::memmove((void*)&m_slot_data[0], (void*)&m_slot_data[m_data_skip_count], (sizeof(T) * m_alloced_slots));
+            m_alloced_slots = total_slots;
+            m_data_skip_count = 0;
+        }
 
         return m_slot_ref_idx - 1;
     }
