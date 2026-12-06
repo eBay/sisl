@@ -166,6 +166,56 @@ TEST_F(StreamTrackerTest, Rollback) {
     EXPECT_EQ(exception_hit, true);
 }
 
+TEST_F(StreamTrackerTest, SteadyTruncateKeepsCapacity) {
+    using tracker_t = StreamTracker< TestData >;
+    auto const window = [this]() { return m_tracker.get_status(2)["alloced_count"].get< size_t >(); };
+
+    // Sliding window: create one, truncate one, keep a few in flight, across several compactions.
+    constexpr int64_t inflight = 8;
+    int64_t const total = 3 * tracker_t::alloc_blk_size;
+    for (int64_t i = 0; i < total; ++i) {
+        m_tracker.create(i, static_cast< int >(i));
+        if (i < inflight) { continue; }
+        auto const upto = i - inflight;
+        m_tracker.complete(upto, upto);
+        ASSERT_EQ(m_tracker.truncate(upto), static_cast< size_t >(upto));
+        ASSERT_GE(window(), tracker_t::alloc_blk_size / 2) << "window shrank after truncating upto " << upto;
+        for (auto j = upto + 1; j <= i; ++j) {
+            ASSERT_EQ(m_tracker.at(j), TestData{static_cast< int >(j)}) << "in-flight idx " << j << " lost";
+        }
+    }
+
+    for (int64_t i = total - inflight; i < total; ++i) {
+        EXPECT_EQ(m_tracker.at(i), TestData{static_cast< int >(i)});
+    }
+
+    m_tracker.rollback(total - 3);
+    EXPECT_EQ(m_tracker.active_upto(), total - 3);
+    EXPECT_THROW(m_tracker.at(total - 1), std::out_of_range);
+    m_tracker.complete(total - inflight, total - 3);
+    EXPECT_EQ(m_tracker.completed_upto(), total - 3);
+    EXPECT_EQ(m_tracker.at(total - 3), TestData{static_cast< int >(total - 3)});
+}
+
+TEST_F(StreamTrackerTest, FullWindowTruncate) {
+    using tracker_t = StreamTracker< TestData >;
+    int64_t next = 0;
+    for (int round = 0; round < 3; ++round) {
+        auto const window = m_tracker.get_status(2)["alloced_count"].get< size_t >();
+        ASSERT_EQ(window, tracker_t::alloc_blk_size) << "round " << round;
+
+        auto const start = next;
+        for (size_t k = 0; k < window; ++k, ++next) {
+            m_tracker.create(next, static_cast< int >(next));
+        }
+        m_tracker.complete(start, next - 1);
+        EXPECT_EQ(m_tracker.truncate(), static_cast< size_t >(next - 1));
+    }
+
+    m_tracker.create(next, static_cast< int >(next));
+    EXPECT_EQ(m_tracker.at(next), TestData{static_cast< int >(next)});
+}
+
 int main(int argc, char* argv[]) {
     ::testing::InitGoogleTest(&argc, argv);
     auto ret = RUN_ALL_TESTS();
