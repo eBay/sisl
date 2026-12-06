@@ -325,13 +325,25 @@ private:
 
         m_data_skip_count += upto_bit;
         m_alloced_slots -= upto_bit;
-        if (m_data_skip_count > compaction_threshold) {
-            std::memmove((void*)&m_slot_data[0], (void*)&m_slot_data[m_data_skip_count], (sizeof(T) * m_alloced_slots));
-            m_data_skip_count = 0;
-        }
 
         m_slot_ref_idx += upto_bit;
         COUNTER_DECREMENT(m_metrics, stream_tracker_unsweeped_completions, upto_bit);
+
+        if (m_data_skip_count > m_alloced_slots) {
+            // Compaction moves the live window to the head, so the skipped slots become usable at the tail again.
+            // The truncation above is already committed: if growing the bitsets throws, compaction is retried on the
+            // next truncate.
+            const auto total_slots = m_alloced_slots + m_data_skip_count;
+            AtomicBitset comp_slot_bits(m_comp_slot_bits);
+            AtomicBitset active_slot_bits(m_active_slot_bits);
+            comp_slot_bits.resize(total_slots);
+            active_slot_bits.resize(total_slots);
+            m_comp_slot_bits = std::move(comp_slot_bits);
+            m_active_slot_bits = std::move(active_slot_bits);
+            std::memmove((void*)&m_slot_data[0], (void*)&m_slot_data[m_data_skip_count], (sizeof(T) * m_alloced_slots));
+            m_alloced_slots = total_slots;
+            m_data_skip_count = 0;
+        }
 
         return m_slot_ref_idx - 1;
     }
