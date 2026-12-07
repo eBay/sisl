@@ -192,8 +192,12 @@ public:
             // The truncation above is already committed: if growing the bitsets throws, compaction is retried on the
             // next truncate.
             const auto total_slots = m_alloced_slots + m_data_skip_count;
-            m_comp_slot_bits.resize(total_slots);
-            m_active_slot_bits.resize(total_slots);
+            AtomicBitset comp_slot_bits(m_comp_slot_bits);
+            AtomicBitset active_slot_bits(m_active_slot_bits);
+            comp_slot_bits.resize(total_slots);
+            active_slot_bits.resize(total_slots);
+            m_comp_slot_bits = std::move(comp_slot_bits);
+            m_active_slot_bits = std::move(active_slot_bits);
             std::memmove((void*)&m_slot_data[0], (void*)&m_slot_data[m_data_skip_count], (sizeof(T) * m_alloced_slots));
             m_alloced_slots = total_slots;
             m_data_skip_count = 0;
