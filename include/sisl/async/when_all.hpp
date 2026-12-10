@@ -25,6 +25,7 @@
 #include <atomic>
 #include <cstddef>
 #include <memory>
+#include <ranges>
 #include <variant>
 #include <vector>
 
@@ -76,6 +77,14 @@ light_task< void > light_fan_run_one(light_task< T > child, std::shared_ptr< std
     latch->count_down();
 }
 
+template < typename T >
+task< void > fan_run_void(task< T > child, std::shared_ptr< fan_latch > latch) {
+    try {
+        (void)co_await std::move(child);
+    } catch (...) {
+    }
+    latch->count_down();
+}
 } // namespace detail
 
 // Start every task concurrently; complete once all have finished, returning results in input order.
@@ -111,4 +120,20 @@ light_task< std::vector< T > > when_all(std::vector< light_task< T > > tasks) {
     co_return std::move(*results);
 }
 
+// Starts make(item) for every item concurrently and completes once all have finished; results are dropped, so
+// children report errors themselves. Unlike when_all, nothing is built up front and a child that completes
+// inline is destroyed before the next starts. Use it instead of a `for (...) co_await child;` loop whose children
+// often complete inline: on inline_scheduler each such iteration resumes nested in the previous completion, so
+// the stack grows with the loop.
+template < std::ranges::sized_range R, typename MakeTask >
+task< void > for_each_concurrent(R&& items, MakeTask make) {
+    auto const n = std::ranges::size(items);
+    if (n == 0) { co_return; }
+    auto latch = std::make_shared< detail::fan_latch >(n);
+    for (auto&& item : items) {
+        stdexec::start_detached(stdexec::write_env(detail::fan_run_void(make(item), latch),
+                                                   stdexec::prop{stdexec::get_scheduler, stdexec::inline_scheduler{}}));
+    }
+    co_await latch->_done;
+}
 } // namespace sisl::async

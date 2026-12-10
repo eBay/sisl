@@ -8,10 +8,12 @@
 #include <optional>
 #include <stdexcept>
 #include <thread>
+#include <vector>
 
 #include <gtest/gtest.h>
 
 #include <sisl/async/coro.hpp>
+#include <sisl/async/when_all.hpp>
 
 namespace {
 
@@ -139,6 +141,56 @@ TEST(coro, SyncWaitForReturnsFalseOnTimeout) {
     // The detached task started by sync_wait_for is still suspended on ev; ev is a stack local that the task
     // holds a reference to, so it must be completed before ev goes out of scope (documented caller obligation).
     ev.complete(0);
+}
+
+// ============================================================================
+// for_each_concurrent
+// ============================================================================
+
+// Started the way iomgr's io_launch starts tasks: continuations resume inline on the completing thread.
+void start_inline(task< void > t) {
+    stdexec::start_detached(
+        stdexec::write_env(std::move(t), stdexec::prop{stdexec::get_scheduler, stdexec::inline_scheduler{}}));
+}
+
+TEST(for_each_concurrent, InlineChildrenDoNotGrowTheStack) {
+    std::vector< int > items(200'000);
+    std::size_t ran{0};
+    bool done{false};
+    start_inline([](std::vector< int >& v, std::size_t& r, bool& d) -> task< void > {
+        co_await sisl::async::for_each_concurrent(v, [&r](int) -> task< void > {
+            ++r;
+            co_return;
+        });
+        d = true;
+    }(items, ran, done));
+    EXPECT_TRUE(done);
+    EXPECT_EQ(ran, items.size());
+}
+
+TEST(for_each_concurrent, WaitsForAChildThatCompletesLater) {
+    value_awaitable< int > ev{};
+    std::vector< int > items{0, 1, 2};
+    bool done{false};
+    start_inline([](std::vector< int >& v, value_awaitable< int >& e, bool& d) -> task< void > {
+        co_await sisl::async::for_each_concurrent(v, [&e](int i) -> task< void > {
+            if (i == 1) { (void)co_await e; }
+        });
+        d = true;
+    }(items, ev, done));
+    EXPECT_FALSE(done);
+    ev.complete(7);
+    EXPECT_TRUE(done);
+}
+
+TEST(for_each_concurrent, EmptyRangeCompletesImmediately) {
+    std::vector< int > items;
+    bool done{false};
+    start_inline([](std::vector< int >& v, bool& d) -> task< void > {
+        co_await sisl::async::for_each_concurrent(v, [](int) -> task< void > { co_return; });
+        d = true;
+    }(items, done));
+    EXPECT_TRUE(done);
 }
 
 } // namespace
