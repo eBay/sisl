@@ -14,51 +14,113 @@
  *********************************************************************************/
 #pragma once
 
+#include <algorithm>
 #include <atomic>
 #include <cstddef>
-
-#include <boost/lockfree/queue.hpp>
+#include <cstdint>
+#include <cstring>
+#include <memory>
+#include <type_traits>
 
 namespace sisl {
 
-// Folly-free replacement for folly::MPMCQueue: a capacity-bounded boost::lockfree MPMC queue plus an
-// approximate size counter (folly exposed this as sizeGuess()). The queue is bounded -- write() returns false
-// when full -- which blkalloc relies on (the slab cache spills to the next level on a full level, and bounds
-// total cached free-blocks). We use the default (pointer-freelist) boost::lockfree::queue pre-reserved to
-// `capacity` and push only via bounded_push() (never grows past the reserved nodes): this gives bounded
-// behavior WITHOUT boost::lockfree::fixed_sized<true>'s hard 65535-element cap (16-bit freelist indices),
-// which the blkalloc free-block / slab-cache capacities exceed. boost::lockfree::queue requires a
-// trivially-copyable element type (blk_num_t, blk_cache_entry both satisfy this). The size counter is the
-// central accounting a bounded+queryable queue inherently needs; boost::lockfree itself keeps no size.
+// Bounded lock-free MPMC queue over a single slot array. Each slot's turn counter names the lap whose writer
+// (even turn) or reader (odd turn) may use it next. write() and read() never block: they fail when the queue
+// is full or empty. A zero-capacity queue is always both.
 template < typename T >
 class BoundedMPMCQueue {
+    static_assert(std::is_trivially_copyable_v< T >, "BoundedMPMCQueue requires a trivially copyable T");
+
 public:
-    explicit BoundedMPMCQueue(const size_t capacity) : m_q{capacity} {}
+    explicit BoundedMPMCQueue(const size_t capacity) :
+            m_capacity{capacity},
+            m_stride{compute_stride(capacity)},
+            m_slots{std::make_unique< Slot[] >(capacity + 2 * kSlotPadding)} {}
 
-    // Non-blocking enqueue; returns false if the queue is full. (folly::MPMCQueue::write)
     bool write(const T& value) {
-        if (m_q.bounded_push(value)) {
-            m_size.fetch_add(1, std::memory_order_relaxed);
-            return true;
+        if (m_capacity == 0) { return false; }
+        auto ticket = m_push_ticket.load(std::memory_order_acquire);
+        while (true) {
+            auto& slot = slot_for(ticket);
+            const auto t = turn_for(ticket);
+            if (slot.turn.load(std::memory_order_acquire) == 2 * t) {
+                if (m_push_ticket.compare_exchange_strong(ticket, ticket + 1)) {
+                    std::memcpy(slot.storage, &value, sizeof(T));
+                    slot.turn.store(2 * t + 1, std::memory_order_release);
+                    return true;
+                }
+            } else {
+                const auto prev = ticket;
+                ticket = m_push_ticket.load(std::memory_order_acquire);
+                if (ticket == prev) { return false; }
+            }
         }
-        return false;
     }
 
-    // Non-blocking dequeue; returns false if the queue is empty. (folly::MPMCQueue::read)
     bool read(T& out_value) {
-        if (m_q.pop(out_value)) {
-            m_size.fetch_sub(1, std::memory_order_relaxed);
-            return true;
+        if (m_capacity == 0) { return false; }
+        auto ticket = m_pop_ticket.load(std::memory_order_acquire);
+        while (true) {
+            auto& slot = slot_for(ticket);
+            const auto t = turn_for(ticket);
+            if (slot.turn.load(std::memory_order_acquire) == 2 * t + 1) {
+                if (m_pop_ticket.compare_exchange_strong(ticket, ticket + 1)) {
+                    std::memcpy(&out_value, slot.storage, sizeof(T));
+                    slot.turn.store(2 * t + 2, std::memory_order_release);
+                    return true;
+                }
+            } else {
+                const auto prev = ticket;
+                ticket = m_pop_ticket.load(std::memory_order_acquire);
+                if (ticket == prev) { return false; }
+            }
         }
-        return false;
     }
 
-    // Approximate number of elements (racy under concurrency, like folly's). (folly::MPMCQueue::sizeGuess)
-    size_t sizeGuess() const { return m_size.load(std::memory_order_relaxed); }
+    size_t sizeGuess() const {
+        // Pops first: the push ticket read afterwards can only be larger, so the difference is never negative.
+        const auto pops = m_pop_ticket.load(std::memory_order_acquire);
+        const auto pushes = m_push_ticket.load(std::memory_order_acquire);
+        return static_cast< size_t >(pushes - pops);
+    }
 
 private:
-    boost::lockfree::queue< T > m_q;
-    std::atomic< size_t > m_size{0};
+    static constexpr size_t kFalseSharingRange{128};
+
+    struct Slot {
+        std::atomic< uint32_t > turn{0};
+        alignas(T) std::byte storage[sizeof(T)];
+    };
+
+    // Spare slots at both ends keep the used ones off cache lines shared with neighbouring allocations.
+    static constexpr size_t kSlotPadding{(kFalseSharingRange - 1) / sizeof(Slot) + 1};
+
+    // Consecutive tickets land `stride` slots apart, so neighbouring operations don't share a cache line.
+    static int compute_stride(const size_t capacity) {
+        static constexpr int small_primes[]{2, 3, 5, 7, 11, 13, 17, 19, 23};
+        int best_stride{1};
+        size_t best_sep{1};
+        if (capacity == 0) { return best_stride; }
+        for (const int stride : small_primes) {
+            if ((stride % capacity) == 0 || (capacity % stride) == 0) { continue; }
+            size_t sep = stride % capacity;
+            sep = std::min(sep, capacity - sep);
+            if (sep > best_sep) {
+                best_stride = stride;
+                best_sep = sep;
+            }
+        }
+        return best_stride;
+    }
+
+    Slot& slot_for(const uint64_t ticket) { return m_slots[((ticket * m_stride) % m_capacity) + kSlotPadding]; }
+    uint32_t turn_for(const uint64_t ticket) const { return static_cast< uint32_t >(ticket / m_capacity); }
+
+    const size_t m_capacity;
+    const int m_stride;
+    std::unique_ptr< Slot[] > m_slots;
+    alignas(kFalseSharingRange) std::atomic< uint64_t > m_push_ticket{0};
+    alignas(kFalseSharingRange) std::atomic< uint64_t > m_pop_ticket{0};
 };
 
 } // namespace sisl

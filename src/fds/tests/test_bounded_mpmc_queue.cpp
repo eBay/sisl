@@ -13,7 +13,9 @@
  *
  *********************************************************************************/
 #include <atomic>
+#include <chrono>
 #include <cstdint>
+#include <memory>
 #include <thread>
 #include <vector>
 
@@ -81,6 +83,47 @@ TEST(BoundedMPMCQueueTest, PreservesFifoOrder) {
         EXPECT_TRUE(q.read(out));
         EXPECT_EQ(out, i);
     }
+}
+
+TEST(BoundedMPMCQueueTest, NonPowerOfTwoCapacityIsExactAcrossLaps) {
+    constexpr size_t capacity{5};
+    BoundedMPMCQueue< uint32_t > q{capacity};
+    uint32_t next_write{0};
+    uint32_t next_read{0};
+    for (int lap{0}; lap < 100; ++lap) {
+        for (size_t i{0}; i < capacity; ++i) {
+            EXPECT_TRUE(q.write(next_write++));
+        }
+        EXPECT_FALSE(q.write(next_write));
+        EXPECT_EQ(q.sizeGuess(), capacity);
+        for (size_t i{0}; i < capacity; ++i) {
+            uint32_t out{0};
+            EXPECT_TRUE(q.read(out));
+            EXPECT_EQ(out, next_read++);
+        }
+        uint32_t out{0};
+        EXPECT_FALSE(q.read(out));
+    }
+}
+
+TEST(BoundedMPMCQueueTest, ZeroCapacityIsAlwaysFullAndEmpty) {
+    BoundedMPMCQueue< int > q{0};
+    EXPECT_FALSE(q.write(1));
+    int out{0};
+    EXPECT_FALSE(q.read(out));
+    EXPECT_EQ(q.sizeGuess(), 0u);
+}
+
+TEST(BoundedMPMCQueueTest, DestroyingFullLargeQueueIsCheap) {
+    constexpr size_t capacity{4 * 1024 * 1024};
+    auto q = std::make_unique< BoundedMPMCQueue< uint32_t > >(capacity);
+    for (size_t i{0}; i < capacity; ++i) {
+        ASSERT_TRUE(q->write(static_cast< uint32_t >(i)));
+    }
+    const auto start = std::chrono::steady_clock::now();
+    q.reset();
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+    EXPECT_LT(elapsed, std::chrono::milliseconds(100));
 }
 
 TEST(BoundedMPMCQueueTest, ConcurrentMultiProducerMultiConsumer) {
