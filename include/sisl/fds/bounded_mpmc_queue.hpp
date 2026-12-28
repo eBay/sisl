@@ -78,10 +78,11 @@ public:
     }
 
     size_t sizeGuess() const {
-        // Pops first: the push ticket read afterwards can only be larger, so the difference is never negative.
+        // Pops first keeps the difference non-negative; operations between the two loads can push it past
+        // capacity, so it is clamped.
         const auto pops = m_pop_ticket.load(std::memory_order_acquire);
         const auto pushes = m_push_ticket.load(std::memory_order_acquire);
-        return static_cast< size_t >(pushes - pops);
+        return std::min(static_cast< size_t >(pushes - pops), m_capacity);
     }
 
 private:
