@@ -12,6 +12,7 @@
  * specific language governing permissions and limitations under the License.
  *
  *********************************************************************************/
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -116,14 +117,18 @@ TEST(BoundedMPMCQueueTest, ZeroCapacityIsAlwaysFullAndEmpty) {
 
 TEST(BoundedMPMCQueueTest, DestroyingFullLargeQueueIsCheap) {
     constexpr size_t capacity{4 * 1024 * 1024};
-    auto q = std::make_unique< BoundedMPMCQueue< uint32_t > >(capacity);
-    for (size_t i{0}; i < capacity; ++i) {
-        ASSERT_TRUE(q->write(static_cast< uint32_t >(i)));
+    // Best of three, so one scheduling pause on a busy machine can't fail it.
+    auto fastest = std::chrono::steady_clock::duration::max();
+    for (int attempt{0}; attempt < 3; ++attempt) {
+        auto q = std::make_unique< BoundedMPMCQueue< uint32_t > >(capacity);
+        for (size_t i{0}; i < capacity; ++i) {
+            ASSERT_TRUE(q->write(static_cast< uint32_t >(i)));
+        }
+        const auto start = std::chrono::steady_clock::now();
+        q.reset();
+        fastest = std::min(fastest, std::chrono::steady_clock::now() - start);
     }
-    const auto start = std::chrono::steady_clock::now();
-    q.reset();
-    const auto elapsed = std::chrono::steady_clock::now() - start;
-    EXPECT_LT(elapsed, std::chrono::milliseconds(100));
+    EXPECT_LT(fastest, std::chrono::milliseconds(100));
 }
 
 TEST(BoundedMPMCQueueTest, ConcurrentMultiProducerMultiConsumer) {

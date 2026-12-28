@@ -18,7 +18,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
+#include <new>
 #include <memory>
 #include <type_traits>
 
@@ -26,7 +26,9 @@ namespace sisl {
 
 // Bounded lock-free MPMC queue over a single slot array. Each slot's turn counter names the lap whose writer
 // (even turn) or reader (odd turn) may use it next. write() and read() never block: they fail when the queue
-// is full or empty. A zero-capacity queue is always both.
+// is full or empty, and also while another thread's operation on the slot they need is still in flight
+// (a write can fail behind an unfinished read of the previous lap, a read behind an unfinished write).
+// A zero-capacity queue is always full and empty.
 template < typename T >
 class BoundedMPMCQueue {
     static_assert(std::is_trivially_copyable_v< T >, "BoundedMPMCQueue requires a trivially copyable T");
@@ -45,7 +47,7 @@ public:
             const auto t = turn_for(ticket);
             if (slot.turn.load(std::memory_order_acquire) == 2 * t) {
                 if (m_push_ticket.compare_exchange_strong(ticket, ticket + 1)) {
-                    std::memcpy(slot.storage, &value, sizeof(T));
+                    std::construct_at(reinterpret_cast< T* >(slot.storage), value);
                     slot.turn.store(2 * t + 1, std::memory_order_release);
                     return true;
                 }
@@ -65,7 +67,7 @@ public:
             const auto t = turn_for(ticket);
             if (slot.turn.load(std::memory_order_acquire) == 2 * t + 1) {
                 if (m_pop_ticket.compare_exchange_strong(ticket, ticket + 1)) {
-                    std::memcpy(&out_value, slot.storage, sizeof(T));
+                    out_value = *slot.value();
                     slot.turn.store(2 * t + 2, std::memory_order_release);
                     return true;
                 }
@@ -91,6 +93,8 @@ private:
     struct Slot {
         std::atomic< uint32_t > turn{0};
         alignas(T) std::byte storage[sizeof(T)];
+
+        T* value() { return std::launder(reinterpret_cast< T* >(storage)); }
     };
 
     // Spare slots at both ends keep the used ones off cache lines shared with neighbouring allocations.
